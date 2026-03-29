@@ -19,44 +19,52 @@ const getTasks = async (req, res) => {
         "name email profileImageUrl"
       );
     } else {
-      tasks = await Task.find({ ...filter, assignedTo: req.user._id }).populate(
+      // For users, find tasks assigned to them, and filter by their status if status query is provided
+      let userFilter = { assignedTo: req.user._id };
+      if (status) {
+        userFilter.assigneeStatuses = { $elemMatch: { user: req.user._id, status: status } };
+      }
+      tasks = await Task.find(userFilter).populate(
         "assignedTo",
         "name email profileImageUrl"
       );
     }
 
-    // Add completed todoChecklist count to each task
+    // Add completed todoChecklist count and userStatus to each task
     tasks = await Promise.all(
       tasks.map(async (task) => {
         const completedCount = task.todoChecklist.filter(
           (item) => item.completed
         ).length;
-        return { ...task._doc, completedTodoCount: completedCount };
+        const userStatus = req.user.role === "admin" ? task.status : (task.assigneeStatuses.find(as => as.user.toString() === req.user._id.toString())?.status || 'Pending');
+        return { ...task._doc, completedTodoCount: completedCount, userStatus };
       })
     );
 
     // Status summary count
-    const allTasks = await Task.countDocuments(
-      req.user.role === "admin" ? {} : { assignedTo: req.user._id }
-    );
+    let statusSummaryFilter = req.user.role === "admin" ? {} : { assignedTo: req.user._id };
 
-    const pendingTasks = await Task.countDocuments({
-      ...filter,
-      status: "Pending",
-      ...(req.user.role !== "admin" && { assignedTo: req.user._id }),
-    });
+    const allTasks = await Task.countDocuments(statusSummaryFilter);
 
-    const inProgressTasks = await Task.countDocuments({
-      ...filter,
-      status: "In Progress",
-      ...(req.user.role !== "admin" && { assignedTo: req.user._id }),
-    });
-
-    const completedTasks = await Task.countDocuments({
-      ...filter,
-      status: "Completed",
-      ...(req.user.role !== "admin" && { assignedTo: req.user._id }),
-    });
+    let pendingTasks, inProgressTasks, completedTasks;
+    if (req.user.role === "admin") {
+      pendingTasks = await Task.countDocuments({ ...statusSummaryFilter, status: "Pending" });
+      inProgressTasks = await Task.countDocuments({ ...statusSummaryFilter, status: "In Progress" });
+      completedTasks = await Task.countDocuments({ ...statusSummaryFilter, status: "Completed" });
+    } else {
+      pendingTasks = await Task.countDocuments({
+        ...statusSummaryFilter,
+        assigneeStatuses: { $elemMatch: { user: req.user._id, status: "Pending" } }
+      });
+      inProgressTasks = await Task.countDocuments({
+        ...statusSummaryFilter,
+        assigneeStatuses: { $elemMatch: { user: req.user._id, status: "In Progress" } }
+      });
+      completedTasks = await Task.countDocuments({
+        ...statusSummaryFilter,
+        assigneeStatuses: { $elemMatch: { user: req.user._id, status: "Completed" } }
+      });
+    }
 
     res.json({
       tasks,
@@ -82,7 +90,12 @@ const getTaskById = async (req, res) => {
       "name email profileImageUrl"
     );
     if (!task) return res.status(404).json({ message: "Task not found" });
-    res.json(task);
+
+    // Add userStatus for the requesting user
+    const userStatus = task.assigneeStatuses.find(as => as.user.toString() === req.user._id.toString())?.status || 'Pending';
+    const taskWithUserStatus = { ...task._doc, userStatus };
+
+    res.json(taskWithUserStatus);
   } catch (error) {
     res.status(500).json({ message: "Server error" });
   }
@@ -116,9 +129,13 @@ const createTask = async (req, res) => {
       attachments,
       todoChecklist,
       createdBy: req.user?._id,
+      assigneeStatuses: assignedTo.map(userId => ({ user: userId, status: 'Pending' })),
     });
 
-    res.status(201).json({ message: "Task created successfully", task });
+    const userStatus = task.assigneeStatuses.find(as => as.user.toString() === req.user._id.toString())?.status || 'Pending';
+    const taskWithUserStatus = { ...task._doc, userStatus };
+
+    res.status(201).json({ message: "Task created successfully", task: taskWithUserStatus });
   } catch (error) {
     res.status(500).json({ message: "Server error" });
   }
@@ -149,7 +166,9 @@ const updateTask = async (req, res) => {
     }
 
     const savedTask = await task.save();
-    res.json({ message: "Task updated Successfully", task: savedTask });
+    const userStatus = savedTask.assigneeStatuses.find(as => as.user.toString() === req.user._id.toString())?.status || 'Pending';
+    const taskWithUserStatus = { ...savedTask._doc, userStatus };
+    res.json({ message: "Task updated Successfully", task: taskWithUserStatus });
   } catch (error) {
     res.status(500).json({ message: "Server error" });
   }
@@ -182,17 +201,32 @@ const updateTaskStatus = async (req, res) => {
       return res.status(403).json({ message: "Not authorized" });
     }
 
-    task.status = req.body.status || task.status;
+    const newStatus = req.body.status || 'Pending';
 
-    if (task.status === "Completed") {
-      task.todoChecklist.forEach((item) => {
-        item.completed = true;
-      });
-      task.progress = 100;
+    console.log("Current User:", req.user._id.toString());
+    console.log("All statuses before update:", task.assigneeStatuses.map(as => ({ user: as.user.toString(), status: as.status })));
+
+    const index = task.assigneeStatuses.findIndex(
+      (as) => as.user.toString().trim() === req.user._id.toString().trim()
+    );
+
+    if (index !== -1) {
+      task.assigneeStatuses[index].status = newStatus;
+      if (newStatus === 'Completed') {
+        task.assigneeStatuses[index].completedAt = new Date();
+      }
+    } else {
+      console.log("⚠️ User not found in assigneeStatuses, not updating");
     }
 
+    // Update global status: if all assignees completed, set to Completed
+    const allCompleted = task.assigneeStatuses.every(as => as.status === 'Completed');
+    task.status = allCompleted ? 'Completed' : (task.assigneeStatuses.some(as => as.status === 'In Progress') ? 'In Progress' : 'Pending');
+
     await task.save();
-    res.json({ message: "Task status updated", task });
+    const userStatus = task.assigneeStatuses.find(as => as.user.toString() === req.user._id.toString())?.status || 'Pending';
+    const taskWithUserStatus = { ...task._doc, userStatus };
+    res.json({ message: "Task status updated", task: taskWithUserStatus });
   } catch (error) {
     res.status(500).json({ message: "Server error" });
   }
@@ -223,22 +257,22 @@ const updateTaskChecklist = async (req, res) => {
         ? Math.round((completedCount / totalItems) * 100)
         : 0;
 
-    // Auto-mark task as completed if all items are checked
-    if (task.progress === 100) {
-      task.status = "Completed";
-    } else if (task.progress > 0) {
-      task.status = "In Progress";
-    } else {
-      task.status = "Pending";
-    }
+    // Update global task status based on all assignee statuses
+    const everyoneCompleted = task.assigneeStatuses.every((as) => as.status === 'Completed');
+    const anyInProgress = task.assigneeStatuses.some((as) => as.status === 'In Progress');
+    task.status = everyoneCompleted ? 'Completed' : anyInProgress ? 'In Progress' : 'Pending';
 
-    await task.save();
-    const updatedTask = await Task.findById(req.params.id).populate(
+    const updatedTask = await task.save();
+    const userStatus = task.assigneeStatuses.find(
+      (as) => as.user.toString() === req.user._id.toString()
+    )?.status || 'Pending';
+
+    const populatedTask = await Task.findById(req.params.id).populate(
       "assignedTo",
       "name email profileImageUrl"
     );
 
-    res.json({ message: "Task checklist updated", task: updatedTask });
+    res.json({ message: "Task checklist updated", task: { ...populatedTask._doc, userStatus } });
   } catch (error) {
     res.status(500).json({ message: "Server error" });
   }
@@ -323,15 +357,15 @@ const getUserDashboardData = async (req, res) => {
     const totalTasks = await Task.countDocuments({ assignedTo: userId });
     const pendingTasks = await Task.countDocuments({
       assignedTo: userId,
-      status: "Pending",
+      assigneeStatuses: { $elemMatch: { user: userId, status: "Pending" } }
     });
     const completedTasks = await Task.countDocuments({
       assignedTo: userId,
-      status: "Completed",
+      assigneeStatuses: { $elemMatch: { user: userId, status: "Completed" } }
     });
     const overdueTasks = await Task.countDocuments({
       assignedTo: userId,
-      status: { $ne: "Completed" },
+      assigneeStatuses: { $elemMatch: { user: userId, status: { $ne: "Completed" } } },
       dueDate: { $lt: new Date() },
     });
 
@@ -339,7 +373,9 @@ const getUserDashboardData = async (req, res) => {
     const taskStatuses = ["Pending", "In Progress", "Completed"];
     const taskDistributionRaw = await Task.aggregate([
       { $match: { assignedTo: userId } },
-      { $group: { _id: "$status", count: { $sum: 1 } } },
+      { $unwind: "$assigneeStatuses" },
+      { $match: { "assigneeStatuses.user": userId } },
+      { $group: { _id: "$assigneeStatuses.status", count: { $sum: 1 } } },
     ]);
 
     const taskDistribution = taskStatuses.reduce((acc, status) => {
@@ -367,7 +403,13 @@ const getUserDashboardData = async (req, res) => {
     const recentTasks = await Task.find({ assignedTo: userId })
       .sort({ createdAt: -1 })
       .limit(10)
-      .select("title status priority dueDate createdAt");
+      .select("title status priority dueDate createdAt assigneeStatuses");
+
+    // Add user-specific status to each task
+    recentTasks.forEach(task => {
+      const userStatus = task.assigneeStatuses.find(as => as.user.toString() === userId.toString());
+      task._doc.userStatus = userStatus ? userStatus.status : 'Pending';
+    });
 
     res.status(200).json({
       statistics: {
@@ -387,6 +429,36 @@ const getUserDashboardData = async (req, res) => {
   }
 };
 
+const getUserTaskStatusDebug = async (req, res) => {
+  try {
+    const userId = req.user._id;
+    const tasks = await Task.find({ assignedTo: userId }).populate(
+      "assignedTo",
+      "name email profileImageUrl"
+    );
+
+    const debugTasks = tasks.map((task) => {
+      const userStatus = task.assigneeStatuses.find(
+        (as) => as.user.toString() === userId.toString()
+      )?.status || 'Pending';
+      return {
+        id: task._id,
+        title: task.title,
+        globalStatus: task.status,
+        userStatus,
+        assigneeStatuses: task.assigneeStatuses.map((as) => ({
+          user: as.user.toString(),
+          status: as.status,
+        })),
+      };
+    });
+
+    res.status(200).json({ debugTasks });
+  } catch (error) {
+    res.status(500).json({ message: "Server error", error: error.message });
+  }
+};
+
 export {
   getTasks,
   getTaskById,
@@ -397,4 +469,5 @@ export {
   updateTaskChecklist,
   getDashboardData,
   getUserDashboardData,
+  getUserTaskStatusDebug,
 };

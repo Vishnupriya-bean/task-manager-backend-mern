@@ -11,13 +11,16 @@ import taskRoutes from "./routes/taskRoutes.js";
 import reportRoutes from "./routes/reportRoutes.js";
 
 // Load environment variables
-dotenv.config();
-
-const app = express();
-
-
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+dotenv.config({ path: path.resolve(__dirname, ".env") });
+
+if (!process.env.JWT_SECRET) {
+  console.warn("Warning: JWT_SECRET is not set in .env, using fallback value");
+}
+
+const app = express();
 
 // Middleware to handle CORS
 app.use(
